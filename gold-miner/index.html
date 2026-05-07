@@ -1,0 +1,1055 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>黄金矿工</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+  background: #1a1a2e;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  height: 100vh;
+  overflow: hidden;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+#game { border-radius: 12px; box-shadow: 0 0 40px rgba(0,0,0,0.5); cursor: pointer; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(function () {
+  var canvas = document.getElementById('game');
+  var ctx = canvas.getContext('2d');
+
+  var W = 800, H = 600;
+  canvas.width = W;
+  canvas.height = H;
+
+  // 响应式缩放
+  function resize() {
+    var scale = Math.min(window.innerWidth / W, window.innerHeight / H) * 0.95;
+    canvas.style.width = W * scale + 'px';
+    canvas.style.height = H * scale + 'px';
+  }
+  resize();
+  window.addEventListener('resize', resize);
+
+  // === 常量 ===
+  var PIVOT_X = W / 2, PIVOT_Y = 130;
+  var GROUND_Y = 170;
+  var MAX_ANGLE = 1.35;       // 最大摆动角度（弧度，约77°）
+  var SWING_SPEED = 1.6;      // 摆动速度
+  var EXTEND_SPEED = 400;     // 伸出速度 px/s
+  var RETRACT_SPEED = 300;    // 基础回收速度 px/s
+  var MIN_ROPE = 85;          // 最小绳长（摆动时可见弧线）
+  var LEVEL_TARGET_BASE = 500;
+  var LEVEL_TARGET_INC = 420;
+  var LEVEL_TIME = 60;
+  var LEVEL_TIME_MIN = 35;
+  var HIGH_SCORE_KEY = 'gold_miner_high';
+
+  // === 预生成场景元素（不随帧变化） ===
+  var clouds = [];
+  var grassBlades = [];
+  var dirtPebbles = [];
+  (function initScene() {
+    // 云朵
+    for (var i = 0; i < 5; i++) {
+      clouds.push({
+        x: 60 + i * 160 + Math.random() * 60,
+        y: 20 + Math.random() * 55,
+        w: 50 + Math.random() * 70,
+        h: 18 + Math.random() * 16
+      });
+    }
+    // 草叶
+    for (var i = 0; i < 80; i++) {
+      grassBlades.push({
+        x: i * 10.5 + Math.random() * 5,
+        h1: 4 + Math.random() * 7,
+        h2: 4 + Math.random() * 7
+      });
+    }
+    // 土壤小石子
+    for (var i = 0; i < 35; i++) {
+      dirtPebbles.push({
+        x: Math.random() * W,
+        y: GROUND_Y + 30 + Math.random() * (H - GROUND_Y - 50),
+        r: 2 + Math.random() * 5,
+        c: Math.random() > 0.5 ? '#5a4535' : '#7a6a55'
+      });
+    }
+  })();
+
+  // === 矿物定义 ===
+  var MINERAL_TYPES = {
+    smallGold:  { name: '小金块', value: 120, weight: 1.0, radius: 14, color: '#f5c842', glow: '#fff3b0' },
+    bigGold:    { name: '大金块', value: 250, weight: 2.5, radius: 22, color: '#e6a817', glow: '#ffd700' },
+    diamond:    { name: '钻石',   value: 350, weight: 0.4, radius: 11, color: '#e8f4f8', glow: '#ffffff' },
+    emerald:    { name: '翡翠',   value: 200, weight: 1.2, radius: 15, color: '#2ecc71', glow: '#7bedb5' },
+    ruby:       { name: '红宝石', value: 220, weight: 1.0, radius: 13, color: '#e74c3c', glow: '#f1948a' },
+    stone:      { name: '石头',   value: 15,  weight: 3.5, radius: 20, color: '#7f8c8d', glow: '#bdc3c7' },
+    bone:       { name: '骨头',   value: 8,   weight: 2.0, radius: 13, color: '#ecf0f1', glow: '#ffffff' },
+  };
+
+  // === 游戏状态 ===
+  var State = { SWINGING: 0, EXTENDING: 1, RETRACTING: 2, LEVEL_DONE: 3, SHOP: 4, GAME_OVER: 5, START: 6 };
+  var state = State.START;
+  var level = 1;
+  var money = 0;
+  var targetMoney = LEVEL_TARGET_BASE;
+  var levelTime = LEVEL_TIME;
+  var highScore = parseInt(localStorage.getItem(HIGH_SCORE_KEY)) || 0;
+
+  // 道具
+  var hasDynamite = false;       // 下次回收速度 ×2
+  var hasLuckyClover = false;    // 当前关目标已降低
+  var strengthLevel = 0;         // 力量药水等级（0=无, 1=+25%, 2=+50%...）
+  var hasMagnet = false;         // 磁铁手套（下次抓取范围+130%）
+  var magnetActive = false;      // 磁铁正在生效中
+  var hasHourglass = false;      // 时光沙漏（下一关+15秒）
+  var hasLuckyStone = false;     // 幸运石（下一关更多宝石）
+
+  // 商店定义
+  var shopItems = [
+    { name:'炸药', price:250, emoji:'🧨', desc:'下一次回收 速度×2', col:0, row:0, prop:'dynamite' },
+    { name:'幸运草', price:200, emoji:'🍀', desc:'下一关目标 -20%', col:1, row:0, prop:'clover' },
+    { name:'力量药水', price:500, emoji:'💪', desc:'永久回收速度 +25%', col:2, row:0, prop:'strength' },
+    { name:'磁铁手套', price:350, emoji:'🧲', desc:'下一次抓取 范围+130%', col:0, row:1, prop:'magnet' },
+    { name:'时光沙漏', price:300, emoji:'⏳', desc:'下一关时间 +15秒', col:1, row:1, prop:'hourglass' },
+    { name:'幸运石', price:450, emoji:'💎', desc:'下一关更多 宝石和钻石', col:2, row:1, prop:'luckyStone' },
+  ];
+
+  // 钩子
+  var swingAngle = 0;
+  var swingDir = 1;
+  var ropeLength = MIN_ROPE;
+  var ropeAngle = 0;
+  var grabbedItem = null;
+  var retractSpeedMult = 1;
+
+  // 矿物
+  var minerals = [];
+  // 粒子
+  var particles = [];
+
+  // 时间
+  var lastTime = 0;
+
+  // 闪烁文字
+  var flashText = '';
+  var flashTimer = 0;
+
+  // === 矿物生成 ===
+  function spawnMinerals() {
+    minerals = [];
+    var count = 8 + level * 2;
+    if (count > 30) count = 30;
+
+    // 幸运石调整概率
+    var probs;
+    if (hasLuckyStone) {
+      hasLuckyStone = false;
+      probs = [
+        { key:'smallGold', p:0.25 }, { key:'bigGold', p:0.48 },
+        { key:'diamond',   p:0.58 }, { key:'emerald',  p:0.67 },
+        { key:'ruby',      p:0.76 }, { key:'stone',    p:0.88 },
+        { key:'bone',      p:1.00 }
+      ];
+    } else {
+      probs = [
+        { key:'smallGold', p:0.30 }, { key:'bigGold', p:0.50 },
+        { key:'diamond',   p:0.58 }, { key:'emerald',  p:0.65 },
+        { key:'ruby',      p:0.72 }, { key:'stone',    p:0.88 },
+        { key:'bone',      p:1.00 }
+      ];
+    }
+
+    var attempts = 0;
+    while (minerals.length < count && attempts < 200) {
+      attempts++;
+      var rnd = Math.random();
+      var typeKey;
+      for (var i = 0; i < probs.length; i++) {
+        if (rnd < probs[i].p) { typeKey = probs[i].key; break; }
+      }
+
+      var type = MINERAL_TYPES[typeKey];
+      var x = type.radius + Math.random() * (W - type.radius * 2);
+      var y = GROUND_Y + 50 + Math.random() * (H - GROUND_Y - 60);
+
+      // 避免重叠
+      var overlap = false;
+      for (var i = 0; i < minerals.length; i++) {
+        var m = minerals[i];
+        var dx = x - m.x, dy = y - m.y;
+        var dist = Math.sqrt(dx * dx + dy * dy);
+        if (dist < type.radius + m.radius + 12) { overlap = true; break; }
+      }
+      if (!overlap) {
+        minerals.push({ x: x, y: y, radius: type.radius, color: type.color,
+          glow: type.glow, name: type.name, value: type.value, weight: type.weight, typeKey: typeKey });
+      }
+    }
+  }
+
+  // === 粒子 ===
+  function spawnParticles(x, y, color, count) {
+    for (var i = 0; i < count; i++) {
+      var angle = Math.random() * Math.PI * 2;
+      var speed = 80 + Math.random() * 200;
+      particles.push({
+        x: x, y: y, vx: Math.cos(angle) * speed, vy: Math.sin(angle) * speed,
+        life: 0.5 + Math.random() * 0.6, maxLife: 0.5 + Math.random() * 0.6,
+        color: color, radius: 2 + Math.random() * 3
+      });
+    }
+  }
+
+  // === 逻辑 ===
+  function getClawTip() {
+    return {
+      x: PIVOT_X + Math.sin(ropeAngle) * ropeLength,
+      y: PIVOT_Y + Math.cos(ropeAngle) * ropeLength
+    };
+  }
+
+  function startExtend() {
+    if (state !== State.SWINGING) return;
+    state = State.EXTENDING;
+    ropeAngle = swingAngle;
+    grabbedItem = null;
+    retractSpeedMult = 1;
+    if (hasDynamite) { retractSpeedMult *= 2; hasDynamite = false; }
+    retractSpeedMult += strengthLevel * 0.3;
+    magnetActive = hasMagnet;
+    hasMagnet = false;
+  }
+
+  function startRetract(item) {
+    state = State.RETRACTING;
+    grabbedItem = item;
+    if (item) {
+      spawnParticles(getClawTip().x, getClawTip().y, item.glow, 12);
+    }
+  }
+
+  function finishRetract() {
+    if (grabbedItem) {
+      money += grabbedItem.value;
+      flashText = '+' + grabbedItem.value;
+      flashTimer = 1.5;
+      minerals = minerals.filter(function (m) { return m !== grabbedItem; });
+      spawnParticles(PIVOT_X, PIVOT_Y, grabbedItem.glow, 15);
+    }
+    grabbedItem = null;
+    ropeLength = MIN_ROPE;
+    retractSpeedMult = 1;
+
+    // 矿物全收集 → 提前结束关卡
+    if (minerals.length === 0) {
+      state = State.LEVEL_DONE;
+    } else {
+      state = State.SWINGING;
+    }
+  }
+
+  function nextLevel() {
+    level++;
+    levelTime = Math.max(LEVEL_TIME_MIN, LEVEL_TIME - (level - 1) * 3);
+    if (hasHourglass) { levelTime += 15; hasHourglass = false; }
+    targetMoney = LEVEL_TARGET_BASE + (level - 1) * LEVEL_TARGET_INC;
+    if (hasLuckyClover) {
+      targetMoney = Math.floor(targetMoney * 0.8);
+      hasLuckyClover = false;
+    }
+    // 注意: hasDynamite, hasMagnet 不应在此清除，它们在 startExtend 时消耗
+    // 注意: hasLuckyStone 在 spawnMinerals 中消耗
+    spawnMinerals();
+    ropeLength = MIN_ROPE;
+    swingAngle = 0;
+    grabbedItem = null;
+    state = State.SWINGING;
+  }
+
+  // === 更新 ===
+  function update(dt) {
+    if (dt > 0.1) dt = 0.1;
+
+    // 粒子
+    for (var i = particles.length - 1; i >= 0; i--) {
+      var p = particles[i];
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vy += 150 * dt;
+      p.life -= dt;
+      if (p.life <= 0) particles.splice(i, 1);
+    }
+
+    // 闪烁文字
+    if (flashTimer > 0) flashTimer -= dt;
+
+    // 关卡计时器
+    if (state === State.SWINGING || state === State.EXTENDING || state === State.RETRACTING) {
+      levelTime -= dt;
+      if (levelTime <= 0) {
+        levelTime = 0;
+        state = State.LEVEL_DONE;
+        return;
+      }
+    }
+
+    // 状态机
+    if (state === State.SWINGING) {
+      swingAngle += SWING_SPEED * dt * swingDir;
+      if (swingAngle > MAX_ANGLE) { swingAngle = MAX_ANGLE; swingDir = -1; }
+      if (swingAngle < -MAX_ANGLE) { swingAngle = -MAX_ANGLE; swingDir = 1; }
+      ropeAngle = swingAngle;
+      ropeLength = MIN_ROPE;
+    }
+    else if (state === State.EXTENDING) {
+      ropeLength += EXTEND_SPEED * dt;
+      var tip = getClawTip();
+      var grabRange = magnetActive ? 14 : 6;
+      // 检测碰撞
+      for (var i = 0; i < minerals.length; i++) {
+        var m = minerals[i];
+        var dx = tip.x - m.x, dy = tip.y - m.y;
+        if (Math.sqrt(dx * dx + dy * dy) < m.radius + grabRange) {
+          startRetract(m);
+          return;
+        }
+      }
+      // 超出边界回收
+      if (tip.x < -20 || tip.x > W + 20 || tip.y > H + 20) {
+        startRetract(null);
+      }
+    }
+    else if (state === State.RETRACTING) {
+      var speed = RETRACT_SPEED * retractSpeedMult;
+      if (grabbedItem) speed /= grabbedItem.weight;
+      ropeLength -= speed * dt;
+      if (ropeLength <= MIN_ROPE) {
+        finishRetract();
+      }
+    }
+  }
+
+  // === 渲染 ===
+  function drawSky() {
+    // 天空渐变
+    var grad = ctx.createLinearGradient(0, 0, 0, GROUND_Y);
+    grad.addColorStop(0, '#4a90d9');
+    grad.addColorStop(0.4, '#7bb8e8');
+    grad.addColorStop(1, '#c9e4f7');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, W, GROUND_Y);
+
+    // 云朵
+    ctx.fillStyle = 'rgba(255,255,255,0.8)';
+    for (var i = 0; i < clouds.length; i++) {
+      var c = clouds[i];
+      ctx.beginPath();
+      ctx.ellipse(c.x, c.y, c.w / 2, c.h / 2, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.ellipse(c.x - c.w * 0.28, c.y - c.h * 0.1, c.w * 0.35, c.h * 0.55, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.ellipse(c.x + c.w * 0.22, c.y + c.h * 0.05, c.w * 0.3, c.h * 0.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  function drawGround() {
+    // 草地层（地表以上）
+    ctx.fillStyle = '#4a8c2a';
+    ctx.fillRect(0, GROUND_Y - 2, W, 12);
+
+    // 地表深色线
+    ctx.fillStyle = '#3d6b1e';
+    ctx.fillRect(0, GROUND_Y + 6, W, 4);
+
+    // 土壤主体 - 多层渐变
+    var grad = ctx.createLinearGradient(0, GROUND_Y + 10, 0, H);
+    grad.addColorStop(0, '#9b7a3c');
+    grad.addColorStop(0.15, '#7d5e2e');
+    grad.addColorStop(0.5, '#5c4018');
+    grad.addColorStop(1, '#3d2810');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, GROUND_Y + 10, W, H - GROUND_Y - 10);
+
+    // 土壤纹理线条
+    ctx.strokeStyle = 'rgba(0,0,0,0.06)';
+    ctx.lineWidth = 1;
+    for (var i = 0; i < 12; i++) {
+      var ly = GROUND_Y + 40 + i * 38;
+      ctx.beginPath();
+      ctx.moveTo(0, ly + Math.sin(i * 2.3) * 8);
+      for (var x = 0; x < W; x += 60) {
+        ctx.lineTo(x, ly + Math.sin(x * 0.02 + i) * 8);
+      }
+      ctx.stroke();
+    }
+
+    // 土壤小石子
+    for (var i = 0; i < dirtPebbles.length; i++) {
+      var p = dirtPebbles[i];
+      ctx.fillStyle = p.c;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,0.08)';
+      ctx.beginPath();
+      ctx.arc(p.x - p.r * 0.2, p.y - p.r * 0.25, p.r * 0.4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 草叶
+    for (var i = 0; i < grassBlades.length; i++) {
+      var g = grassBlades[i];
+      ctx.fillStyle = i % 3 === 0 ? '#5da832' : '#4a9428';
+      ctx.beginPath();
+      ctx.moveTo(g.x, GROUND_Y + 5);
+      ctx.lineTo(g.x - 3, GROUND_Y - g.h1);
+      ctx.lineTo(g.x + 3, GROUND_Y - g.h2);
+      ctx.fill();
+    }
+  }
+
+  function drawMiner() {
+    var mx = PIVOT_X - 62, my = GROUND_Y + 8;
+
+    // 木平台
+    ctx.fillStyle = '#8b5e3c';
+    ctx.fillRect(mx - 30, my - 10, 150, 16);
+    ctx.fillStyle = '#a0724a';
+    ctx.fillRect(mx - 30, my - 10, 150, 4);
+    // 木纹
+    ctx.strokeStyle = 'rgba(0,0,0,0.2)';
+    ctx.lineWidth = 1;
+    for (var i = 0; i < 6; i++) {
+      ctx.beginPath();
+      ctx.moveTo(mx - 25, my - 6 + i * 3);
+      ctx.lineTo(mx + 115, my - 6 + i * 3);
+      ctx.stroke();
+    }
+    // 支架
+    ctx.fillStyle = '#6b4226';
+    ctx.fillRect(mx - 28, my - 10, 8, -40);
+    ctx.fillRect(mx + 112, my - 10, 8, -40);
+
+    // 矿工身体
+    var bx = PIVOT_X - 28, by = my - 42;
+    // 靴子
+    ctx.fillStyle = '#3d2817';
+    ctx.fillRect(bx - 4, by + 32, 14, 8);
+    ctx.fillRect(bx + 8, by + 32, 14, 8);
+    // 裤子（牛仔蓝）
+    ctx.fillStyle = '#3a5f8a';
+    ctx.fillRect(bx - 1, by + 18, 12, 16);
+    ctx.fillRect(bx + 7, by + 18, 12, 16);
+    // 腰带
+    ctx.fillStyle = '#5c3a1e';
+    ctx.fillRect(bx - 2, by + 17, 22, 3);
+    // 上衣
+    ctx.fillStyle = '#c0392b';
+    ctx.fillRect(bx - 3, by + 4, 24, 15);
+    // 胳膊
+    ctx.fillStyle = '#c0392b';
+    ctx.fillRect(bx - 8, by + 6, 7, 11);
+    ctx.fillRect(bx + 19, by + 6, 7, 11);
+    // 手
+    ctx.fillStyle = '#f5c6a0';
+    ctx.beginPath();
+    ctx.arc(bx - 4, by + 18, 4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(bx + 22, by + 18, 4, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 头
+    ctx.fillStyle = '#f5c6a0';
+    ctx.beginPath();
+    ctx.arc(bx + 9, by - 2, 13, 0, Math.PI * 2);
+    ctx.fill();
+    // 安全帽
+    ctx.fillStyle = '#f5c842';
+    ctx.beginPath();
+    ctx.arc(bx + 9, by - 6, 15, Math.PI, 0);
+    ctx.fill();
+    ctx.fillStyle = '#e6a817';
+    ctx.fillRect(bx - 6, by - 6, 30, 4);
+    // 帽灯
+    ctx.fillStyle = '#fff';
+    ctx.beginPath();
+    ctx.arc(bx + 9, by - 21, 5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#ffd700';
+    ctx.beginPath();
+    ctx.arc(bx + 9, by - 21, 3, 0, Math.PI * 2);
+    ctx.fill();
+    // 眼睛
+    ctx.fillStyle = '#1a1a1a';
+    ctx.beginPath();
+    ctx.arc(bx + 5, by - 5, 2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(bx + 14, by - 5, 2, 0, Math.PI * 2);
+    ctx.fill();
+    // 胡子
+    ctx.fillStyle = '#ccc';
+    ctx.fillRect(bx + 4, by, 12, 4);
+  }
+
+  function drawMinerals() {
+    for (var i = 0; i < minerals.length; i++) {
+      var m = minerals[i];
+      // 发光
+      var glowGrad = ctx.createRadialGradient(m.x, m.y, m.radius * 0.5, m.x, m.y, m.radius + 6);
+      glowGrad.addColorStop(0, m.glow);
+      glowGrad.addColorStop(1, 'transparent');
+      ctx.fillStyle = glowGrad;
+      ctx.beginPath();
+      ctx.arc(m.x, m.y, m.radius + 6, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 主体
+      var grad = ctx.createRadialGradient(m.x - m.radius * 0.3, m.y - m.radius * 0.3, m.radius * 0.1, m.x, m.y, m.radius);
+      grad.addColorStop(0, m.glow);
+      grad.addColorStop(0.7, m.color);
+      grad.addColorStop(1, '#00000033');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(m.x, m.y, m.radius, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 闪烁高光
+      ctx.fillStyle = 'rgba(255,255,255,0.35)';
+      ctx.beginPath();
+      ctx.arc(m.x - m.radius * 0.25, m.y - m.radius * 0.3, m.radius * 0.35, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 钻石特殊形状
+      if (m.typeKey === 'diamond') {
+        ctx.fillStyle = 'rgba(255,255,255,0.6)';
+        ctx.beginPath();
+        ctx.moveTo(m.x, m.y - m.radius);
+        ctx.lineTo(m.x + m.radius * 0.6, m.y);
+        ctx.lineTo(m.x, m.y + m.radius);
+        ctx.lineTo(m.x - m.radius * 0.6, m.y);
+        ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = '#fff';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+
+      // 标签
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 10px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('$' + m.value, m.x, m.y);
+    }
+  }
+
+  function drawHook() {
+    var tip = getClawTip();
+
+    // 钩子尖端光晕（方便看清位置）
+    var glowGrad = ctx.createRadialGradient(tip.x, tip.y, 0, tip.x, tip.y, 14);
+    glowGrad.addColorStop(0, 'rgba(255,255,200,0.8)');
+    glowGrad.addColorStop(1, 'rgba(255,255,200,0)');
+    ctx.fillStyle = glowGrad;
+    ctx.beginPath();
+    ctx.arc(tip.x, tip.y, 14, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 绳索阴影
+    ctx.strokeStyle = 'rgba(0,0,0,0.3)';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(PIVOT_X + 1, PIVOT_Y + 1);
+    ctx.lineTo(tip.x + 1, tip.y + 1);
+    ctx.stroke();
+
+    // 绳索主体
+    ctx.strokeStyle = '#a0825c';
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(PIVOT_X, PIVOT_Y);
+    ctx.lineTo(tip.x, tip.y);
+    ctx.stroke();
+
+    // 绳索高光
+    ctx.strokeStyle = 'rgba(255,240,210,0.4)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(PIVOT_X, PIVOT_Y);
+    ctx.lineTo(tip.x, tip.y);
+    ctx.stroke();
+
+    // 钩子（始终保持垂直向下，不随绳索旋转）
+    var hookSize = 12;
+    ctx.save();
+    ctx.translate(tip.x, tip.y);
+
+    // 钩子外发光
+    ctx.shadowColor = 'rgba(255,255,200,0.5)';
+    ctx.shadowBlur = 8;
+
+    // 钩子主体 - 亮金属色
+    ctx.fillStyle = '#d4b896';
+    ctx.strokeStyle = '#8b6914';
+    ctx.lineWidth = 2;
+
+    // 左爪
+    ctx.beginPath();
+    ctx.moveTo(0, hookSize);
+    ctx.lineTo(-9, hookSize + 8);
+    ctx.lineTo(-9, hookSize + 20);
+    ctx.lineTo(-4, hookSize + 8);
+    ctx.lineTo(0, hookSize);
+    ctx.fill();
+    ctx.stroke();
+
+    // 右爪
+    ctx.beginPath();
+    ctx.moveTo(0, hookSize);
+    ctx.lineTo(9, hookSize + 8);
+    ctx.lineTo(9, hookSize + 20);
+    ctx.lineTo(4, hookSize + 8);
+    ctx.lineTo(0, hookSize);
+    ctx.fill();
+    ctx.stroke();
+
+    // 连接环
+    ctx.fillStyle = '#c9a96e';
+    ctx.strokeStyle = '#8b6914';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(0, 0, 7, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // 高光
+    ctx.fillStyle = 'rgba(255,255,255,0.5)';
+    ctx.beginPath();
+    ctx.arc(-2, -2, 3, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.shadowColor = 'transparent';
+    ctx.shadowBlur = 0;
+    ctx.restore();
+
+    // 如果抓着物品，画在钩子下方
+    if (grabbedItem && state === State.RETRACTING) {
+      var gx = tip.x, gy = tip.y + 24;
+      // 发光
+      var gGrad = ctx.createRadialGradient(gx, gy, grabbedItem.radius * 0.4, gx, gy, grabbedItem.radius + 5);
+      gGrad.addColorStop(0, grabbedItem.glow);
+      gGrad.addColorStop(1, 'transparent');
+      ctx.fillStyle = gGrad;
+      ctx.beginPath();
+      ctx.arc(gx, gy, grabbedItem.radius + 5, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 主体
+      ctx.fillStyle = grabbedItem.color;
+      ctx.beginPath();
+      ctx.arc(gx, gy, grabbedItem.radius, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(0,0,0,0.3)';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    }
+  }
+
+  function drawParticles() {
+    for (var i = 0; i < particles.length; i++) {
+      var p = particles[i];
+      ctx.globalAlpha = p.life / p.maxLife;
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.radius * (p.life / p.maxLife), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawUI() {
+    // 顶栏背景
+    ctx.fillStyle = 'rgba(0,0,0,0.6)';
+    ctx.fillRect(0, 0, W, 50);
+
+    // 关卡
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 16px sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText('第 ' + level + ' 关', 20, 32);
+
+    // 倒计时
+    var secs = Math.ceil(levelTime);
+    var timeColor = secs <= 10 ? '#e74c3c' : '#fff';
+    ctx.fillStyle = timeColor;
+    ctx.font = 'bold 16px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('⏱ ' + secs + 's', W / 2 - 40, 32);
+
+    // 目标
+    ctx.fillStyle = '#ffd700';
+    ctx.font = '14px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('目标: $' + targetMoney, W / 2 + 80, 32);
+
+    // 当前金额
+    var moneyColor = money >= targetMoney ? '#2ecc71' : '#fff';
+    ctx.fillStyle = moneyColor;
+    ctx.font = 'bold 16px sans-serif';
+    ctx.textAlign = 'right';
+    ctx.fillText('$' + money, W - 20, 32);
+
+    // 最高分
+    ctx.fillStyle = '#aaa';
+    ctx.font = '12px sans-serif';
+    ctx.textAlign = 'right';
+    ctx.fillText('最高: $' + highScore, W - 20, 14);
+
+    // 道具状态
+    var activeItems = [];
+    if (hasDynamite) activeItems.push('🧨炸药');
+    if (hasMagnet) activeItems.push('🧲磁铁');
+    if (hasLuckyClover) activeItems.push('🍀幸运草');
+    if (hasHourglass) activeItems.push('⏳沙漏');
+    if (hasLuckyStone) activeItems.push('💎幸运石');
+    if (strengthLevel > 0) activeItems.push('💪力量Lv.' + strengthLevel);
+
+    if (activeItems.length > 0) {
+      ctx.fillStyle = 'rgba(255,255,255,0.85)';
+      ctx.font = '13px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('已激活: ' + activeItems.join('  '), W / 2, 66);
+    }
+
+    // 操作提示
+    if (state === State.SWINGING) {
+      ctx.fillStyle = 'rgba(255,255,255,0.7)';
+      ctx.font = '14px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('点击屏幕释放钩子', W / 2, H - 20);
+    }
+
+    // 闪烁金币
+    if (flashTimer > 0) {
+      ctx.globalAlpha = Math.min(1, flashTimer);
+      ctx.fillStyle = '#ffd700';
+      ctx.font = 'bold 28px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(flashText, W / 2, H / 2 - 40);
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  function drawStartScreen() {
+    // 半透明遮罩
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    ctx.fillRect(0, 0, W, H);
+
+    // 标题
+    ctx.fillStyle = '#ffd700';
+    ctx.font = 'bold 48px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('黄金矿工', W / 2, H / 2 - 50);
+
+    ctx.fillStyle = '#fff';
+    ctx.font = '18px sans-serif';
+    ctx.fillText('点击屏幕开始游戏', W / 2, H / 2 + 10);
+
+    ctx.fillStyle = '#bbb';
+    ctx.font = '14px sans-serif';
+    ctx.fillText('抓取金矿和宝石，完成每关目标金额', W / 2, H / 2 + 45);
+  }
+
+  function drawLevelDone() {
+    var pass = money >= targetMoney;
+    ctx.fillStyle = 'rgba(0,0,0,0.65)';
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.fillStyle = pass ? '#ffd700' : '#e74c3c';
+    ctx.font = 'bold 40px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(pass ? '过关！' : '未达标！', W / 2, H / 2 - 80);
+
+    ctx.fillStyle = '#fff';
+    ctx.font = '20px sans-serif';
+    ctx.fillText('当前金额: $' + money + ' / 目标: $' + targetMoney, W / 2, H / 2 - 30);
+
+    if (pass) {
+      ctx.fillStyle = '#2ecc71';
+      ctx.font = 'bold 22px sans-serif';
+      ctx.fillText('点击进入商店', W / 2, H / 2 + 30);
+    } else {
+      ctx.fillStyle = '#e74c3c';
+      ctx.font = 'bold 22px sans-serif';
+      ctx.fillText('点击重新开始', W / 2, H / 2 + 30);
+    }
+
+    if (money > highScore) {
+      highScore = money;
+      localStorage.setItem(HIGH_SCORE_KEY, highScore);
+      ctx.fillStyle = '#ffd700';
+      ctx.font = 'bold 18px sans-serif';
+      ctx.fillText('🎉 新最高分！', W / 2, H / 2 + 60);
+    }
+  }
+
+  function drawShop() {
+    ctx.fillStyle = 'rgba(0,0,0,0.72)';
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.fillStyle = '#ffd700';
+    ctx.font = 'bold 34px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('道具商店', W / 2, 100);
+
+    ctx.fillStyle = '#fff';
+    ctx.font = '16px sans-serif';
+    ctx.fillText('余额: $' + money + '    即将进入第 ' + (level + 1) + ' 关', W / 2, 135);
+
+    // 3×2 网格
+    var gridLeft = 175, gridTop = 160;
+    var cardW = 138, cardH = 135;
+    var gapX = 18, gapY = 16;
+
+    for (var i = 0; i < shopItems.length; i++) {
+      var si = shopItems[i];
+      var bx = gridLeft + si.col * (cardW + gapX);
+      var by = gridTop + si.row * (cardH + gapY);
+
+      // 判断是否可购买
+      var owned = false;
+      if (si.prop === 'dynamite') owned = hasDynamite;
+      else if (si.prop === 'clover') owned = hasLuckyClover;
+      else if (si.prop === 'magnet') owned = hasMagnet;
+      else if (si.prop === 'hourglass') owned = hasHourglass;
+      else if (si.prop === 'luckyStone') owned = hasLuckyStone;
+
+      var canBuy = money >= si.price && !owned;
+
+      // 卡片背景
+      ctx.fillStyle = owned ? 'rgba(46,204,113,0.15)' : (canBuy ? 'rgba(255,255,255,0.1)' : 'rgba(255,255,255,0.04)');
+      ctx.strokeStyle = owned ? 'rgba(46,204,113,0.6)' : (canBuy ? 'rgba(255,215,0,0.45)' : 'rgba(255,255,255,0.12)');
+      ctx.lineWidth = 2;
+      roundRect(bx, by, cardW, cardH, 12);
+      ctx.fill();
+      ctx.stroke();
+
+      // 道具名
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 15px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(si.emoji + ' ' + si.name, bx + cardW / 2, by + 34);
+
+      // 价格
+      ctx.fillStyle = canBuy ? '#ffd700' : '#999';
+      ctx.font = '13px sans-serif';
+      ctx.fillText('$' + si.price, bx + cardW / 2, by + 54);
+
+      // 描述
+      ctx.fillStyle = '#bbb';
+      ctx.font = '12px sans-serif';
+      ctx.fillText(si.desc, bx + cardW / 2, by + 80);
+
+      // 状态标签
+      if (owned) {
+        ctx.fillStyle = '#2ecc71';
+        ctx.font = 'bold 12px sans-serif';
+        ctx.fillText('✓ 已拥有', bx + cardW / 2, by + 108);
+      } else if (!canBuy) {
+        ctx.fillStyle = '#e74c3c';
+        ctx.font = '12px sans-serif';
+        ctx.fillText('余额不足', bx + cardW / 2, by + 108);
+      } else {
+        ctx.fillStyle = '#ffd700';
+        ctx.font = '12px sans-serif';
+        ctx.fillText('点击购买', bx + cardW / 2, by + 108);
+      }
+    }
+
+    // 跳过按钮区域
+    ctx.fillStyle = '#2ecc71';
+    ctx.font = 'bold 20px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('跳过商店 → 开始第 ' + (level + 1) + ' 关', W / 2, 480);
+
+    ctx.fillStyle = '#999';
+    ctx.font = '13px sans-serif';
+    ctx.fillText('点击道具卡片购买 | 点击底部跳过', W / 2, 510);
+  }
+
+  function roundRect(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.lineTo(x + w - r, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+    ctx.lineTo(x + w, y + h - r);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+    ctx.lineTo(x + r, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+    ctx.lineTo(x, y + r);
+    ctx.quadraticCurveTo(x, y, x + r, y);
+    ctx.closePath();
+  }
+
+  function render() {
+    ctx.clearRect(0, 0, W, H);
+
+    if (state === State.START) {
+      drawSky();
+      drawGround();
+      drawMiner();
+      drawMinerals();
+      drawHook();
+      drawParticles();
+      drawUI();
+      drawStartScreen();
+      return;
+    }
+
+    drawSky();
+    drawGround();
+    drawMiner();
+    drawMinerals();
+    drawHook();
+    drawParticles();
+    drawUI();
+
+    if (state === State.LEVEL_DONE) {
+      drawLevelDone();
+    } else if (state === State.SHOP) {
+      drawShop();
+    }
+  }
+
+  // === 点击处理 ===
+  canvas.addEventListener('click', function (e) {
+    var rect = canvas.getBoundingClientRect();
+    var scaleX = W / rect.width;
+    var scaleY = H / rect.height;
+    var mx = (e.clientX - rect.left) * scaleX;
+    var my = (e.clientY - rect.top) * scaleY;
+
+    if (state === State.START) {
+      money = 0;
+      level = 1;
+      levelTime = LEVEL_TIME;
+      targetMoney = LEVEL_TARGET_BASE;
+      hasDynamite = false;
+      hasLuckyClover = false;
+      strengthLevel = 0;
+      hasMagnet = false;
+      magnetActive = false;
+      hasHourglass = false;
+      hasLuckyStone = false;
+      spawnMinerals();
+      state = State.SWINGING;
+      return;
+    }
+
+    if (state === State.SWINGING) {
+      startExtend();
+      return;
+    }
+
+    if (state === State.LEVEL_DONE) {
+      var pass = money >= targetMoney;
+      if (pass) {
+        state = State.SHOP;
+      } else {
+        // 游戏结束，重新开始
+        if (money > highScore) {
+          highScore = money;
+          localStorage.setItem(HIGH_SCORE_KEY, highScore);
+        }
+        money = 0;
+        level = 1;
+        levelTime = LEVEL_TIME;
+        targetMoney = LEVEL_TARGET_BASE;
+        hasDynamite = false;
+        hasLuckyClover = false;
+        strengthLevel = 0;
+        hasMagnet = false;
+        magnetActive = false;
+        hasHourglass = false;
+        hasLuckyStone = false;
+        spawnMinerals();
+        state = State.SWINGING;
+      }
+      return;
+    }
+
+    if (state === State.SHOP) {
+      // 检查每个商品卡片
+      var gridLeft = 175, gridTop = 160;
+      var cardW = 138, cardH = 135, gapX = 18, gapY = 16;
+      var clickedItem = false;
+
+      for (var i = 0; i < shopItems.length; i++) {
+        var si = shopItems[i];
+        var bx = gridLeft + si.col * (cardW + gapX);
+        var by = gridTop + si.row * (cardH + gapY);
+
+        if (mx >= bx && mx <= bx + cardW && my >= by && my <= by + cardH) {
+          clickedItem = true;
+          var owned = false;
+          if (si.prop === 'dynamite') owned = hasDynamite;
+          else if (si.prop === 'clover') owned = hasLuckyClover;
+          else if (si.prop === 'magnet') owned = hasMagnet;
+          else if (si.prop === 'hourglass') owned = hasHourglass;
+          else if (si.prop === 'luckyStone') owned = hasLuckyStone;
+
+          if (money >= si.price && !owned) {
+            money -= si.price;
+            if (si.prop === 'dynamite') hasDynamite = true;
+            else if (si.prop === 'clover') hasLuckyClover = true;
+            else if (si.prop === 'strength') strengthLevel++;
+            else if (si.prop === 'magnet') hasMagnet = true;
+            else if (si.prop === 'hourglass') hasHourglass = true;
+            else if (si.prop === 'luckyStone') hasLuckyStone = true;
+          }
+          break;
+        }
+      }
+
+      // 点击底部区域（跳过）
+      if (!clickedItem && my > 455) {
+        nextLevel();
+      }
+      return;
+    }
+  });
+
+  // === 主循环 ===
+  function gameLoop(time) {
+    if (!lastTime) lastTime = time;
+    var dt = (time - lastTime) / 1000;
+    lastTime = time;
+
+    update(dt);
+    render();
+    requestAnimationFrame(gameLoop);
+  }
+
+  // 初始化
+  spawnMinerals();
+  render();
+  requestAnimationFrame(gameLoop);
+})();
+</script>
+</body>
+</html>
